@@ -3,22 +3,43 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(ARDUINO_ARCH_ESP32)
+#include <esp_timer.h>
+#endif
+
 Mti_Serial::Mti_Serial(Stream &serial)
+    : Mti_Serial(serial, NULL, NULL)
+{
+}
+
+Mti_Serial::Mti_Serial(Stream &serial, BulkReadFn bulk_read, void *bulk_read_context)
     : _serial(serial),
+      _bulk_read(bulk_read),
+      _bulk_read_context(bulk_read_context),
       _parser_state(WAIT_PREAMBLE),
       _payload_index(0),
       _checksum_accumulator(0),
       _last_rx_ms(0),
       _parser_timeout_ms(MTI3_UART_DEFAULT_PARSER_TIMEOUT_MS),
+      _current_frame_start_us(0),
+      _packet_fifo_head(0),
+      _packet_fifo_tail(0),
+      _packet_fifo_count(0),
       _has_new_euler(false),
       _has_new_acc(false),
       _has_new_gyro(false),
       _has_new_packet(false),
       _frame_ready(false),
+      _acc_convention(ACC_CONVENTION_SENSOR),
       _coord_system(COORD_ENU),
-      _output_hz(MTI3_UART_DEFAULT_OUTPUT_HZ),
-      _acc_convention(ACC_CONVENTION_SENSOR)
+      _output_hz(MTI3_UART_DEFAULT_OUTPUT_HZ)
 {
+}
+
+void Mti_Serial::set_bulk_reader(BulkReadFn bulk_read, void *bulk_read_context)
+{
+    _bulk_read = bulk_read;
+    _bulk_read_context = bulk_read_context;
 }
 
 void Mti_Serial::begin()
@@ -39,6 +60,8 @@ void Mti_Serial::begin()
 
     _stats = ParserStats();
     _last_valid_frame = XbusFrame();
+    _current_frame_start_us = 0;
+    clear_packet_fifo();
 
     reset_parser();
 }
@@ -50,10 +73,11 @@ void Mti_Serial::reset_parser()
     _payload_index = 0;
     _checksum_accumulator = 0;
     _last_rx_ms = millis();
+    _current_frame_start_us = 0;
     _stats.parser_resets++;
 }
 
-void Mti_Serial::poll()
+void Mti_Serial::service_parser_timeout()
 {
     const uint32_t now = millis();
 
@@ -65,17 +89,55 @@ void Mti_Serial::poll()
             reset_parser();
         }
     }
+}
 
-    while (_serial.available() > 0)
+size_t Mti_Serial::read_transport(uint8_t *buffer, size_t size)
+{
+    if (!buffer || size == 0)
+        return 0;
+
+    if (_bulk_read)
     {
-        const int raw = _serial.read();
-        if (raw < 0)
+        const size_t bulk_read = _bulk_read(_bulk_read_context, buffer, size);
+        if (bulk_read > 0)
+            return (bulk_read > size) ? size : bulk_read;
+    }
+
+    const int raw = _serial.read();
+    if (raw < 0)
+        return 0;
+
+    buffer[0] = (uint8_t)raw;
+    return 1;
+}
+
+void Mti_Serial::poll()
+{
+    service_parser_timeout();
+
+    uint8_t buffer[MTI3_UART_POLL_BUFFER_SIZE];
+
+    for (;;)
+    {
+        const int available = _serial.available();
+        if (available <= 0)
             break;
 
-        _last_rx_ms = millis();
-        _stats.bytes_rx++;
+        size_t to_read = (size_t)available;
+        if (to_read > sizeof(buffer))
+            to_read = sizeof(buffer);
 
-        process_byte((uint8_t)raw);
+        const size_t bytes_read = read_transport(buffer, to_read);
+        if (bytes_read == 0)
+            break;
+
+        for (size_t i = 0; i < bytes_read; ++i)
+        {
+            _last_rx_ms = millis();
+            _stats.bytes_rx++;
+
+            process_byte(buffer[i]);
+        }
     }
 }
 
@@ -99,6 +161,9 @@ bool Mti_Serial::poll_until_frame(uint32_t timeout_ms)
 
         while (_serial.available() > 0)
         {
+            if ((uint32_t)(millis() - start_ms) >= timeout_ms)
+                break;
+
             const int raw = _serial.read();
             if (raw < 0)
                 break;
@@ -125,6 +190,9 @@ void Mti_Serial::process_byte(uint8_t b)
     case WAIT_PREAMBLE:
         if (b == XBUS_PREAMBLE)
         {
+            _current_frame_start_us = now_us();
+            _building_frame = XbusFrame();
+            _building_frame.rx_start_us = _current_frame_start_us;
             _parser_state = WAIT_BID;
         }
         break;
@@ -138,6 +206,9 @@ void Mti_Serial::process_byte(uint8_t b)
         else if (b == XBUS_PREAMBLE)
         {
             _stats.resync_count++;
+            _current_frame_start_us = now_us();
+            _building_frame = XbusFrame();
+            _building_frame.rx_start_us = _current_frame_start_us;
             _parser_state = WAIT_BID;
         }
         else
@@ -189,6 +260,9 @@ void Mti_Serial::process_byte(uint8_t b)
     {
         _building_frame.checksum = b;
         _building_frame.rx_ms = millis();
+        _building_frame.rx_complete_us = now_us();
+        if (_building_frame.rx_start_us == 0)
+            _building_frame.rx_start_us = _building_frame.rx_complete_us;
 
         const uint8_t expected = (uint8_t)(0x100 - (_checksum_accumulator & 0xFF));
 
@@ -247,6 +321,11 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 {
     size_t index = 0;
     const uint32_t now = millis();
+    Packet packet;
+
+    packet.timestamp_us = (frame.rx_start_us != 0) ? frame.rx_start_us : frame.rx_complete_us;
+    packet.completed_us = frame.rx_complete_us;
+    packet.frame_counter = _stats.frame_counter;
 
     while ((index + 3U) <= frame.len)
     {
@@ -275,11 +354,13 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 
                 if (decode_float_triplet_be(data, data_len, roll, pitch, yaw))
                 {
-                    _euler.roll = roll;
-                    _euler.pitch = pitch;
-                    _euler.yaw = yaw;
-                    _euler.valid = true;
-                    _euler.updated_ms = now;
+                    packet.euler.roll = roll;
+                    packet.euler.pitch = pitch;
+                    packet.euler.yaw = yaw;
+                    packet.euler.valid = true;
+                    packet.euler.updated_ms = now;
+
+                    _euler = packet.euler;
                     _has_new_euler = true;
                 }
             }
@@ -296,11 +377,13 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 
                 if (decode_float_triplet_be(data, data_len, x, y, z))
                 {
-                    _acc.x = x;
-                    _acc.y = y;
-                    _acc.z = z;
-                    _acc.valid = true;
-                    _acc.updated_ms = now;
+                    packet.acc.x = x;
+                    packet.acc.y = y;
+                    packet.acc.z = z;
+                    packet.acc.valid = true;
+                    packet.acc.updated_ms = now;
+
+                    _acc = packet.acc;
                     _has_new_acc = true;
                 }
             }
@@ -317,11 +400,13 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 
                 if (decode_float_triplet_be(data, data_len, x, y, z))
                 {
-                    _gyro.x = x;
-                    _gyro.y = y;
-                    _gyro.z = z;
-                    _gyro.valid = true;
-                    _gyro.updated_ms = now;
+                    packet.gyro.x = x;
+                    packet.gyro.y = y;
+                    packet.gyro.z = z;
+                    packet.gyro.valid = true;
+                    packet.gyro.updated_ms = now;
+
+                    _gyro = packet.gyro;
                     _has_new_gyro = true;
                 }
             }
@@ -334,6 +419,28 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 
         index += data_len;
     }
+
+    packet.valid = packet.euler.valid || packet.acc.valid || packet.gyro.valid;
+    if (packet.valid)
+        push_packet(packet);
+}
+
+void Mti_Serial::push_packet(const Packet &packet)
+{
+    if (_packet_fifo_count >= MTI3_UART_PACKET_FIFO_SIZE)
+    {
+        _packet_fifo_tail = (_packet_fifo_tail + 1U) % MTI3_UART_PACKET_FIFO_SIZE;
+        _packet_fifo_count--;
+        _stats.packet_fifo_overflow++;
+    }
+
+    _packet_fifo[_packet_fifo_head] = packet;
+    _packet_fifo_head = (_packet_fifo_head + 1U) % MTI3_UART_PACKET_FIFO_SIZE;
+    _packet_fifo_count++;
+    _stats.packets_queued++;
+
+    if (_packet_fifo_count > _stats.packet_fifo_depth_max)
+        _stats.packet_fifo_depth_max = (uint32_t)_packet_fifo_count;
 }
 
 bool Mti_Serial::decode_float_be(const uint8_t *src, float &out) const
@@ -656,12 +763,42 @@ bool Mti_Serial::has_new_acc() const { return _has_new_acc; }
 bool Mti_Serial::has_new_gyro() const { return _has_new_gyro; }
 
 bool Mti_Serial::has_new_packet() const { return _has_new_packet; }
+bool Mti_Serial::has_decoded_packet() const { return _packet_fifo_count > 0; }
+size_t Mti_Serial::available_packets() const { return _packet_fifo_count; }
+
+bool Mti_Serial::pop_packet(Packet &packet)
+{
+    if (_packet_fifo_count == 0)
+        return false;
+
+    packet = _packet_fifo[_packet_fifo_tail];
+    _packet_fifo_tail = (_packet_fifo_tail + 1U) % MTI3_UART_PACKET_FIFO_SIZE;
+    _packet_fifo_count--;
+    _stats.packets_popped++;
+
+    if (packet.acc.valid && (_acc_convention == ACC_CONVENTION_INVERTED))
+    {
+        packet.acc.x = -packet.acc.x;
+        packet.acc.y = -packet.acc.y;
+        packet.acc.z = -packet.acc.z;
+    }
+
+    return true;
+}
+
 void Mti_Serial::clear_new_euler_flag() { _has_new_euler = false; }
 void Mti_Serial::clear_new_acc_flag() { _has_new_acc = false; }
 
 void Mti_Serial::clear_new_gyro_flag() { _has_new_gyro = false; }
 
 void Mti_Serial::clear_new_packet_flag() { _has_new_packet = false; }
+
+void Mti_Serial::clear_packet_fifo()
+{
+    _packet_fifo_head = 0;
+    _packet_fifo_tail = 0;
+    _packet_fifo_count = 0;
+}
 
 Mti_Serial::CoordinateSystem Mti_Serial::get_coordinate_system() const { return _coord_system; }
 
@@ -677,10 +814,35 @@ uint32_t Mti_Serial::get_parser_timeout_ms() const { return _parser_timeout_ms; 
 
 void Mti_Serial::discard_input()
 {
-    while (_serial.available() > 0)
+    const uint32_t start_ms = millis();
+    size_t discarded = 0;
+    uint8_t buffer[MTI3_UART_POLL_BUFFER_SIZE];
+
+    while ((discarded < MTI3_UART_DISCARD_INPUT_MAX_BYTES) &&
+           ((uint32_t)(millis() - start_ms) < MTI3_UART_DISCARD_INPUT_TIMEOUT_MS))
     {
-        _serial.read();
+        const int available = _serial.available();
+        if (available <= 0)
+            break;
+
+        size_t to_read = (size_t)available;
+        const size_t remaining_budget = MTI3_UART_DISCARD_INPUT_MAX_BYTES - discarded;
+
+        if (to_read > sizeof(buffer))
+            to_read = sizeof(buffer);
+
+        if (to_read > remaining_budget)
+            to_read = remaining_budget;
+
+        const size_t bytes_read = read_transport(buffer, to_read);
+        if (bytes_read == 0)
+            break;
+
+        discarded += bytes_read;
+        yield();
     }
+
+    clear_packet_fifo();
 }
 
 uint8_t Mti_Serial::compute_checksum(uint8_t bid, uint8_t mid, uint8_t len, const uint8_t *payload)
@@ -696,6 +858,15 @@ uint8_t Mti_Serial::compute_checksum(uint8_t bid, uint8_t mid, uint8_t len, cons
     }
 
     return (uint8_t)(0x100 - (sum & 0xFF));
+}
+
+uint64_t Mti_Serial::now_us()
+{
+#if defined(ARDUINO_ARCH_ESP32)
+    return (uint64_t)esp_timer_get_time();
+#else
+    return (uint64_t)micros();
+#endif
 }
 
 #if MTI3_UART_ENABLE_FRAME_DEBUG

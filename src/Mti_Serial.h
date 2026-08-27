@@ -5,6 +5,8 @@
 class Mti_Serial
 {
 public:
+    typedef size_t (*BulkReadFn)(void *context, uint8_t *buffer, size_t size);
+
     // =====================================================
     // XBUS / MTI CONSTANTS
     // =====================================================
@@ -115,11 +117,26 @@ public:
         uint8_t checksum;
         bool valid;
         uint32_t rx_ms;
+        uint64_t rx_start_us;
+        uint64_t rx_complete_us;
 
-        XbusFrame() : mid(0), len(0), checksum(0), valid(false), rx_ms(0)
+        XbusFrame() : mid(0), len(0), checksum(0), valid(false), rx_ms(0), rx_start_us(0), rx_complete_us(0)
         {
             memset(payload, 0, sizeof(payload));
         }
+    };
+
+    struct Packet
+    {
+        Euler euler;
+        Acc acc;
+        Gyro gyro;
+        uint64_t timestamp_us;
+        uint64_t completed_us;
+        uint32_t frame_counter;
+        bool valid;
+
+        Packet() : timestamp_us(0), completed_us(0), frame_counter(0), valid(false) {}
     };
 
     struct ParserStats
@@ -132,6 +149,10 @@ public:
         uint32_t timeout_count;
         uint32_t parser_resets;
         uint32_t frame_counter;
+        uint32_t packets_queued;
+        uint32_t packets_popped;
+        uint32_t packet_fifo_overflow;
+        uint32_t packet_fifo_depth_max;
         uint8_t last_mid;
         uint8_t last_error_code;
 
@@ -144,6 +165,10 @@ public:
               timeout_count(0),
               parser_resets(0),
               frame_counter(0),
+              packets_queued(0),
+              packets_popped(0),
+              packet_fifo_overflow(0),
+              packet_fifo_depth_max(0),
               last_mid(0),
               last_error_code(0)
         {
@@ -151,8 +176,10 @@ public:
     };
 
     explicit Mti_Serial(Stream &serial);
+    Mti_Serial(Stream &serial, BulkReadFn bulk_read, void *bulk_read_context);
 
     void begin();
+    void set_bulk_reader(BulkReadFn bulk_read, void *bulk_read_context);
     void poll();
     bool poll_until_frame(uint32_t timeout_ms);
     void reset_parser();
@@ -176,11 +203,15 @@ public:
     bool has_new_acc() const;
     bool has_new_gyro() const;
     bool has_new_packet() const;
+    bool has_decoded_packet() const;
+    size_t available_packets() const;
+    bool pop_packet(Packet &packet);
 
     void clear_new_euler_flag();
     void clear_new_acc_flag();
     void clear_new_gyro_flag();
     void clear_new_packet_flag();
+    void clear_packet_fifo();
 
     CoordinateSystem get_coordinate_system() const;
     uint16_t get_output_hz() const;
@@ -215,6 +246,8 @@ private:
     };
 
     Stream &_serial;
+    BulkReadFn _bulk_read;
+    void *_bulk_read_context;
 
     ParserState _parser_state;
     XbusFrame _building_frame;
@@ -224,10 +257,15 @@ private:
     uint16_t _checksum_accumulator;
     uint32_t _last_rx_ms;
     uint32_t _parser_timeout_ms;
+    uint64_t _current_frame_start_us;
 
     Euler _euler;
     Acc _acc;
     Gyro _gyro;
+    Packet _packet_fifo[MTI3_UART_PACKET_FIFO_SIZE];
+    size_t _packet_fifo_head;
+    size_t _packet_fifo_tail;
+    size_t _packet_fifo_count;
 
     bool _has_new_euler;
     bool _has_new_acc;
@@ -243,9 +281,12 @@ private:
 
     ParserStats _stats;
 
+    void service_parser_timeout();
+    size_t read_transport(uint8_t *buffer, size_t size);
     void process_byte(uint8_t b);
     void on_frame_ready(const XbusFrame &frame);
     void decode_mtdata2(const XbusFrame &frame);
+    void push_packet(const Packet &packet);
 
     bool decode_float_be(const uint8_t *src, float &out) const;
     bool decode_float_triplet_be(const uint8_t *src, size_t len, float &a, float &b, float &c) const;
@@ -261,6 +302,7 @@ private:
                                               uint8_t *out_cmd, size_t out_size, size_t &out_len) const;
 
     static uint8_t compute_checksum(uint8_t bid, uint8_t mid, uint8_t len, const uint8_t *payload);
+    static uint64_t now_us();
 
     Result set_alignment_rotation_in_config(uint8_t frame,
                                             float q0, float q1, float q2, float q3,
