@@ -9,12 +9,19 @@
 
 namespace
 {
+constexpr size_t OUTPUT_ENTRY_SIZE = 4;
+constexpr size_t MAX_OUTPUT_ENTRIES = 32;
 constexpr uint8_t MID_REQ_AVAILABLE_FILTER_PROFILES = 0x62;
 constexpr uint8_t MID_AVAILABLE_FILTER_PROFILES = 0x63;
 constexpr uint8_t MID_OPTION_FLAGS = 0x48;
 constexpr uint8_t MID_OPTION_FLAGS_ACK = 0x49;
 constexpr uint32_t OPTION_FLAG_AHS = 0x00000010;
 constexpr uint32_t OPTION_FLAG_ICC = 0x00000080;
+
+uint16_t read_u16_be(const uint8_t *bytes)
+{
+    return (static_cast<uint16_t>(bytes[0]) << 8) | bytes[1];
+}
 
 bool add_option_change(Mti_Serial::OptionChange change, uint32_t flag,
                        uint32_t &set_flags, uint32_t &clear_flags)
@@ -58,9 +65,7 @@ Mti_Serial::Mti_Serial(Stream &serial, BulkReadFn bulk_read, void *bulk_read_con
       _has_new_gyro(false),
       _has_new_packet(false),
       _frame_ready(false),
-      _acc_convention(ACC_CONVENTION_SENSOR),
-      _coord_system(COORD_ENU),
-      _output_hz(MTI3_UART_DEFAULT_OUTPUT_HZ)
+      _acc_convention(ACC_CONVENTION_SENSOR)
 {
 }
 
@@ -70,8 +75,9 @@ void Mti_Serial::set_bulk_reader(BulkReadFn bulk_read, void *bulk_read_context)
     _bulk_read_context = bulk_read_context;
 }
 
-void Mti_Serial::begin()
+void Mti_Serial::invalidate_output_configuration()
 {
+    _output_configuration = Output_Configuration{};
     _euler = Euler();
     _acc = Acc();
     _gyro = Gyro();
@@ -80,18 +86,33 @@ void Mti_Serial::begin()
     _has_new_acc = false;
     _has_new_gyro = false;
     _has_new_packet = false;
+    clear_packet_fifo();
+}
+
+Mti_Serial::Result Mti_Serial::begin(uint32_t timeout_ms)
+{
+    invalidate_output_configuration();
     _frame_ready = false;
 
-    _coord_system = COORD_ENU;
-    _output_hz = MTI3_UART_DEFAULT_OUTPUT_HZ;
     _acc_convention = ACC_CONVENTION_SENSOR;
 
     _stats = ParserStats();
     _last_valid_frame = XbusFrame();
     _current_frame_start_us = 0;
-    clear_packet_fifo();
-
     reset_parser();
+
+    Result result = go_to_config(timeout_ms);
+    if (result != RESULT_OK)
+        return result;
+
+    XbusFrame response;
+    Output_Configuration output;
+    result = request_config_value(MID_SET_OUTPUT_CONFIGURATION, MID_SET_OUTPUT_CONFIGURATION_ACK,
+                                  timeout_ms, &response);
+    if (result == RESULT_OK)
+        result = decode_output_configuration(response, output);
+
+    return finish_output_configuration(result, output, timeout_ms);
 }
 
 void Mti_Serial::reset_parser()
@@ -347,6 +368,9 @@ void Mti_Serial::on_frame_ready(const XbusFrame &frame)
 
 void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 {
+    if (!has_output_configuration())
+        return;
+
     size_t index = 0;
     const uint32_t now = millis();
     Packet packet;
@@ -370,11 +394,13 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
         const uint16_t data_id = ((uint16_t)data_id_hi << 8) | data_id_lo;
         const uint8_t *data = &frame.payload[index];
 
-        switch (data_id & 0xFFF0)
+        switch (data_id)
         {
         case XDI_EULER_ANGLES_BASE:
+        case XDI_EULER_ANGLES_BASE | COORD_NED:
+        case XDI_EULER_ANGLES_BASE | COORD_NWU:
         {
-            if (data_len == 12)
+            if (_output_configuration.euler.matches(data_id) && data_len == 12)
             {
                 float roll = 0.0f;
                 float pitch = 0.0f;
@@ -397,7 +423,7 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 
         case XDI_ACCELERATION_BASE:
         {
-            if (data_len == 12)
+            if (_output_configuration.acceleration.matches(data_id) && data_len == 12)
             {
                 float x = 0.0f;
                 float y = 0.0f;
@@ -420,7 +446,7 @@ void Mti_Serial::decode_mtdata2(const XbusFrame &frame)
 
         case XDI_RATE_OF_TURN_BASE:
         {
-            if (data_len == 12)
+            if (_output_configuration.rate_of_turn.matches(data_id) && data_len == 12)
             {
                 float x = 0.0f;
                 float y = 0.0f;
@@ -550,7 +576,8 @@ Mti_Serial::Result Mti_Serial::wait_for_mid(uint8_t expected_mid, uint32_t timeo
 }
 
 Mti_Serial::Result Mti_Serial::send_command_and_wait_ack(const uint8_t *cmd, size_t len,
-                                                     uint8_t expected_mid, uint32_t timeout_ms)
+                                                     uint8_t expected_mid, uint32_t timeout_ms,
+                                                     XbusFrame *out_frame)
 {
     discard_input();
     reset_parser();
@@ -559,7 +586,7 @@ Mti_Serial::Result Mti_Serial::send_command_and_wait_ack(const uint8_t *cmd, siz
     if (tx != RESULT_OK)
         return tx;
 
-    return wait_for_mid(expected_mid, timeout_ms, NULL);
+    return wait_for_mid(expected_mid, timeout_ms, out_frame);
 }
 
 Mti_Serial::Result Mti_Serial::go_to_config(uint32_t timeout_ms)
@@ -612,7 +639,7 @@ Mti_Serial::Result Mti_Serial::build_output_configuration_command(uint16_t hz, C
     if (!out_cmd)
         return RESULT_INVALID_ARG;
 
-    if (!validate_output_hz(hz))
+    if (!validate_output_hz(hz) || (coord != COORD_ENU && coord != COORD_NED && coord != COORD_NWU))
         return RESULT_INVALID_ARG;
 
     // 3 entry * 4 byte = 12 payload bytes
@@ -658,27 +685,90 @@ Mti_Serial::Result Mti_Serial::build_output_configuration_command(uint16_t hz, C
     return RESULT_OK;
 }
 
+void Mti_Serial::Output_Channel::add(uint16_t id, uint16_t frequency)
+{
+    if (data_id == 0)
+    {
+        data_id = id;
+        hz = frequency;
+    }
+    else if (data_id != id || hz != frequency)
+    {
+        ambiguous = true;
+    }
+}
+
+Mti_Serial::Result Mti_Serial::decode_output_configuration(const XbusFrame &frame, Output_Configuration &output)
+{
+    if (frame.len % OUTPUT_ENTRY_SIZE != 0 || frame.len / OUTPUT_ENTRY_SIZE > MAX_OUTPUT_ENTRIES)
+        return RESULT_BAD_ACK;
+
+    Output_Configuration parsed;
+    for (size_t offset = 0; offset < frame.len; offset += OUTPUT_ENTRY_SIZE)
+    {
+        const uint16_t data_id = read_u16_be(&frame.payload[offset]);
+        const uint16_t hz = read_u16_be(&frame.payload[offset + 2]);
+
+        switch (data_id)
+        {
+        case XDI_EULER_ANGLES_BASE:
+        case XDI_EULER_ANGLES_BASE | COORD_NED:
+        case XDI_EULER_ANGLES_BASE | COORD_NWU:
+            parsed.euler.add(data_id, hz);
+            break;
+        case XDI_ACCELERATION_BASE:
+            parsed.acceleration.add(data_id, hz);
+            break;
+        case XDI_RATE_OF_TURN_BASE:
+            parsed.rate_of_turn.add(data_id, hz);
+            break;
+        default:
+            break;
+        }
+    }
+
+    parsed.valid = true;
+    output = parsed;
+    return RESULT_OK;
+}
+
+Mti_Serial::Result Mti_Serial::finish_output_configuration(Result result, const Output_Configuration &output,
+                                                        uint32_t timeout_ms)
+{
+    // Try to resume measurement even when the configuration exchange failed.
+    const Result measurement = go_to_measurement(timeout_ms);
+    if (result != RESULT_OK)
+        return result;
+    if (measurement == RESULT_OK)
+        _output_configuration = output;
+    return measurement;
+}
+
 Mti_Serial::Result Mti_Serial::configure_output(uint16_t hz, CoordinateSystem coord, uint32_t timeout_ms)
 {
     uint8_t cmd[17];
     size_t cmd_len = 0;
+    Result result = build_output_configuration_command(hz, coord, cmd, sizeof(cmd), cmd_len);
+    if (result != RESULT_OK)
+        return result;
 
-    Result r = go_to_config(timeout_ms);
-    if (r != RESULT_OK)
-        return r;
+    invalidate_output_configuration();
+    result = go_to_config(timeout_ms);
+    if (result != RESULT_OK)
+        return result;
 
-    r = build_output_configuration_command(hz, coord, cmd, sizeof(cmd), cmd_len);
-    if (r != RESULT_OK)
-        return r;
+    XbusFrame response;
+    Output_Configuration output;
+    result = send_command_and_wait_ack(cmd, cmd_len, MID_SET_OUTPUT_CONFIGURATION_ACK, timeout_ms, &response);
+    if (result == RESULT_OK)
+        result = decode_output_configuration(response, output);
+    if (result == RESULT_OK &&
+        (!output.euler.matches(XDI_EULER_ANGLES_BASE | coord) || output.euler.hz != hz ||
+         !output.acceleration.matches(XDI_ACCELERATION_BASE) || output.acceleration.hz != hz ||
+         !output.rate_of_turn.matches(XDI_RATE_OF_TURN_BASE) || output.rate_of_turn.hz != hz))
+        result = RESULT_BAD_ACK;
 
-    r = send_command_and_wait_ack(cmd, cmd_len, MID_SET_OUTPUT_CONFIGURATION_ACK, timeout_ms);
-    if (r != RESULT_OK)
-        return r;
-
-    _coord_system = coord;
-    _output_hz = hz;
-
-    return go_to_measurement(timeout_ms);
+    return finish_output_configuration(result, output, timeout_ms);
 }
 
 Mti_Serial::Result Mti_Serial::set_alignment_rotation(
@@ -788,10 +878,11 @@ Mti_Serial::Result Mti_Serial::set_general_filter_profile(uint32_t timeout_ms)
     return set_filter_profile(FILTER_PROFILE_GENERAL, timeout_ms);
 }
 
-Mti_Serial::Result Mti_Serial::request_config_value(uint8_t mid, uint8_t expected_mid, uint32_t timeout_ms)
+Mti_Serial::Result Mti_Serial::request_config_value(uint8_t mid, uint8_t expected_mid, uint32_t timeout_ms,
+                                                  XbusFrame *out_frame)
 {
     const uint8_t cmd[] = {XBUS_PREAMBLE, XBUS_BID, mid, 0, compute_checksum(XBUS_BID, mid, 0, NULL)};
-    return send_command_and_wait_ack(cmd, sizeof(cmd), expected_mid, timeout_ms);
+    return send_command_and_wait_ack(cmd, sizeof(cmd), expected_mid, timeout_ms, out_frame);
 }
 
 Mti_Serial::Result Mti_Serial::read_filter_profile_in_config(FilterProfileInfo &profile, uint32_t timeout_ms)
@@ -950,9 +1041,34 @@ void Mti_Serial::clear_packet_fifo()
     _packet_fifo_count = 0;
 }
 
-Mti_Serial::CoordinateSystem Mti_Serial::get_coordinate_system() const { return _coord_system; }
+bool Mti_Serial::has_output_configuration() const { return _output_configuration.valid; }
 
-uint16_t Mti_Serial::get_output_hz() const { return _output_hz; }
+Mti_Serial::CoordinateSystem Mti_Serial::get_coordinate_system() const
+{
+    if (!has_output_configuration() || !_output_configuration.euler.enabled())
+        return COORD_UNDEFINED;
+
+    return static_cast<CoordinateSystem>(_output_configuration.euler.data_id & (COORD_NED | COORD_NWU));
+}
+
+uint16_t Mti_Serial::get_output_hz() const
+{
+    if (!has_output_configuration())
+        return 0;
+
+    uint16_t common_hz = 0;
+    const Output_Channel channels[] = {
+        _output_configuration.euler, _output_configuration.acceleration, _output_configuration.rate_of_turn};
+    for (const Output_Channel &channel : channels)
+    {
+        if (!channel.enabled())
+            continue;
+        if (channel.hz == 0 || channel.hz == 0xFFFF || (common_hz != 0 && channel.hz != common_hz))
+            return 0;
+        common_hz = channel.hz;
+    }
+    return common_hz;
+}
 
 const Mti_Serial::XbusFrame &Mti_Serial::get_last_valid_frame() const { return _last_valid_frame; }
 

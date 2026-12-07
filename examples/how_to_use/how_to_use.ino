@@ -11,6 +11,7 @@ HardwareSerial SerialMti(2);
 
 // Create MTi driver instance
 Mti_Serial mti(SerialMti);
+static bool mti_ready = false;
 
 // Optional: print parser statistics every N milliseconds
 static uint32_t last_stats_print_ms = 0;
@@ -49,34 +50,6 @@ static void print_result(const char *label, Mti_Serial::Result result)
         Serial.println("UNKNOWN");
         break;
     }
-}
-
-static bool configure_mti()
-{
-    Mti_Serial::Result result;
-
-    result = mti.go_to_config();
-    print_result("go_to_config", result);
-    if (result != Mti_Serial::RESULT_OK)
-        return false;
-
-    // Set same output rate for euler, gyro and acceleration
-    result = mti.set_output_config(10);
-    print_result("set_output_config", result);
-    if (result != Mti_Serial::RESULT_OK)
-        return false;
-
-    result = mti.set_filters_profile();
-    print_result("set_filters_profile", result);
-    if (result != Mti_Serial::RESULT_OK)
-        return false;
-
-    result = mti.go_to_measurement();
-    print_result("go_to_measurement", result);
-    if (result != Mti_Serial::RESULT_OK)
-        return false;
-
-    return true;
 }
 
 static void print_stats()
@@ -134,26 +107,31 @@ void setup()
     // Change baud rate / RX / TX pins to match your hardware.
     SerialMti.begin(115200, SERIAL_8N1, 33, 32);
 
-    mti.begin();
+    const auto begin_result = mti.begin();
+    print_result("begin (read active output)", begin_result);
+    if (begin_result != Mti_Serial::RESULT_OK)
+        return;
 
-    if (!configure_mti())
-    {
-        Serial.println("MTi configuration failed.");
-    }
-    else
-    {
-        Serial.println("MTi configured successfully.");
-    }
+    // Explicitly request the three outputs printed below.
+    const auto output_result = mti.configure_output(10, Mti_Serial::COORD_ENU);
+    print_result("configure_output", output_result);
+    mti_ready = output_result == Mti_Serial::RESULT_OK;
 }
 
 void loop()
 {
+    if (!mti_ready)
+    {
+        delay(100);
+        return;
+    }
+
     // Keep parser updated
     mti.poll();
 
     if (mti.has_new_euler())
     {
-        const Mti_Serial::EulerAngles &e = mti.get_euler();
+        const Mti_Serial::Euler &e = mti.get_euler();
 
         Serial.print("[EULER] roll=");
         Serial.print(e.roll, 3);
@@ -167,9 +145,9 @@ void loop()
         mti.clear_new_euler_flag();
     }
 
-    if (mti.has_new_acceleration())
+    if (mti.has_new_acc())
     {
-        const Mti_Serial::Acceleration &a = mti.get_acceleration();
+        const Mti_Serial::Acc a = mti.get_acc();
 
         Serial.print("[ACC] x=");
         Serial.print(a.x, 3);
@@ -180,7 +158,7 @@ void loop()
         Serial.print(" updated_ms=");
         Serial.println(a.updated_ms);
 
-        mti.clear_new_acceleration_flag();
+        mti.clear_new_acc_flag();
     }
 
     if (mti.has_new_gyro())

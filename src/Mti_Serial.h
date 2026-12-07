@@ -48,7 +48,8 @@ public:
     {
         COORD_ENU = 0x0,
         COORD_NED = 0x4,
-        COORD_NWU = 0x8
+        COORD_NWU = 0x8,
+        COORD_UNDEFINED = 0xFF
     };
 
     enum Result
@@ -213,7 +214,8 @@ public:
     explicit Mti_Serial(Stream &serial);
     Mti_Serial(Stream &serial, BulkReadFn bulk_read, void *bulk_read_context);
 
-    void begin();
+    // The transport must already be running. Read the sensor output without changing it.
+    Result begin(uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
     void set_bulk_reader(BulkReadFn bulk_read, void *bulk_read_context);
     void poll();
     bool poll_until_frame(uint32_t timeout_ms);
@@ -248,8 +250,9 @@ public:
     void clear_new_packet_flag();
     void clear_packet_fifo();
 
-    CoordinateSystem get_coordinate_system() const;
-    uint16_t get_output_hz() const;
+    bool has_output_configuration() const;
+    CoordinateSystem get_coordinate_system() const; // COORD_UNDEFINED without unambiguous Euler output.
+    uint16_t get_output_hz() const; // Zero if supported outputs have no common known rate.
 
     const XbusFrame &get_last_valid_frame() const;
     const ParserStats &get_stats() const;
@@ -295,6 +298,25 @@ private:
         WAIT_CHECKSUM
     };
 
+    struct Output_Channel
+    {
+        uint16_t data_id = 0;
+        uint16_t hz = 0;
+        bool ambiguous = false;
+
+        void add(uint16_t id, uint16_t frequency);
+        bool enabled() const { return data_id != 0 && !ambiguous; }
+        bool matches(uint16_t id) const { return enabled() && data_id == id; }
+    };
+
+    struct Output_Configuration
+    {
+        Output_Channel euler;
+        Output_Channel acceleration;
+        Output_Channel rate_of_turn;
+        bool valid = false;
+    };
+
     Stream &_serial;
     BulkReadFn _bulk_read;
     void *_bulk_read_context;
@@ -326,8 +348,7 @@ private:
 
     AccelerationConvention _acc_convention;
 
-    CoordinateSystem _coord_system;
-    uint16_t _output_hz;
+    Output_Configuration _output_configuration;
 
     ParserStats _stats;
 
@@ -337,6 +358,7 @@ private:
     void on_frame_ready(const XbusFrame &frame);
     void decode_mtdata2(const XbusFrame &frame);
     void push_packet(const Packet &packet);
+    void invalidate_output_configuration();
 
     bool decode_float_be(const uint8_t *src, float &out) const;
     bool decode_float_triplet_be(const uint8_t *src, size_t len, float &a, float &b, float &c) const;
@@ -345,9 +367,14 @@ private:
 
     Result send_raw_command(const uint8_t *cmd, size_t len);
     Result send_command_and_wait_ack(const uint8_t *cmd, size_t len,
-                                     uint8_t expected_mid, uint32_t timeout_ms);
+                                     uint8_t expected_mid, uint32_t timeout_ms,
+                                     XbusFrame *out_frame = nullptr);
     Result wait_for_mid(uint8_t expected_mid, uint32_t timeout_ms, XbusFrame *out_frame);
-    Result request_config_value(uint8_t mid, uint8_t expected_mid, uint32_t timeout_ms);
+    Result request_config_value(uint8_t mid, uint8_t expected_mid, uint32_t timeout_ms,
+                                XbusFrame *out_frame = nullptr);
+    static Result decode_output_configuration(const XbusFrame &frame, Output_Configuration &output);
+    Result finish_output_configuration(Result result, const Output_Configuration &output,
+                                       uint32_t timeout_ms);
 
     Result build_output_configuration_command(uint16_t hz, CoordinateSystem coord,
                                               uint8_t *out_cmd, size_t out_size, size_t &out_len) const;
