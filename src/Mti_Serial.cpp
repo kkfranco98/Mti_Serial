@@ -1,6 +1,6 @@
 #include "Mti_Serial.h"
 
-#include <math.h>
+#include <cmath>
 #include <string.h>
 
 #if defined(ARDUINO_ARCH_ESP32)
@@ -515,12 +515,13 @@ bool Mti_Serial::decode_float_be(const uint8_t *src, float &out) const
 bool Mti_Serial::decode_float_triplet_be(const uint8_t *src, size_t len,
                                        float &a, float &b, float &c) const
 {
-    if (!src || len < 12)
+    if (!src || len != 12)
         return false;
 
     return decode_float_be(src + 0, a) &&
            decode_float_be(src + 4, b) &&
-           decode_float_be(src + 8, c);
+           decode_float_be(src + 8, c) &&
+           std::isfinite(a) && std::isfinite(b) && std::isfinite(c);
 }
 
 bool Mti_Serial::validate_output_hz(uint16_t hz) const

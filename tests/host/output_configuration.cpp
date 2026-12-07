@@ -4,6 +4,7 @@
 #include <deque>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -52,18 +53,20 @@ Bytes output(std::initializer_list<std::pair<uint16_t, uint16_t>> entries)
     return bytes;
 }
 
+void append_measurement(Bytes &payload, uint16_t id, const Bytes &data)
+{
+    append_u16(payload, id);
+    payload.push_back(static_cast<uint8_t>(data.size()));
+    payload.insert(payload.end(), data.begin(), data.end());
+}
+
 Bytes measurements(std::initializer_list<uint16_t> ids)
 {
     const Bytes floats{0x3F, 0xC0, 0, 0, 0xC0, 0, 0, 0, 0x3E, 0x80, 0, 0};
     const Bytes fixed{0, 0x18, 0, 0, 0, 0x08, 0, 0, 0, 0x04, 0, 0};
     Bytes bytes;
     for (const uint16_t id : ids)
-    {
-        append_u16(bytes, id);
-        bytes.push_back(12);
-        const auto &data = (id & 0x3) == 1 ? fixed : floats;
-        bytes.insert(bytes.end(), data.begin(), data.end());
-    }
+        append_measurement(bytes, id, (id & 0x3) == 1 ? fixed : floats);
     return frame(0x36, bytes);
 }
 
@@ -179,6 +182,72 @@ void test_skip_unexpected_blocks()
     stream.verify_complete();
 }
 
+void test_skip_non_finite_measurements()
+{
+    Scripted_Stream stream;
+    Mti_Serial mti(stream);
+    stream.expect_begin(output({{EULER_ENU, 10}, {ACCELERATION, 10}, {RATE_OF_TURN, 10}}));
+    assert(mti.begin() == Mti_Serial::RESULT_OK);
+
+    stream.inject(measurements({EULER_ENU, ACCELERATION, RATE_OF_TURN}));
+    mti.poll();
+    Mti_Serial::Packet previous;
+    assert(mti.pop_packet(previous));
+    assert(previous.euler.valid && previous.acc.valid && previous.gyro.valid);
+    mti.clear_new_euler_flag();
+    mti.clear_new_acc_flag();
+    mti.clear_new_gyro_flag();
+
+    const Bytes nan_first{0x7F, 0xC0, 0, 0, 0xC0, 0, 0, 0, 0x3E, 0x80, 0, 0};
+    const Bytes pos_inf_second{0x3F, 0xC0, 0, 0, 0x7F, 0x80, 0, 0, 0x3E, 0x80, 0, 0};
+    const Bytes neg_inf_third{0x3F, 0xC0, 0, 0, 0xC0, 0, 0, 0, 0xFF, 0x80, 0, 0};
+    const Bytes finite{0x7F, 0x7F, 0xFF, 0xFF, 0xC0, 0x40, 0, 0, 0x3E, 0, 0, 0};
+
+    Bytes payload;
+    append_measurement(payload, EULER_ENU, nan_first);
+    append_measurement(payload, ACCELERATION, pos_inf_second);
+    append_measurement(payload, RATE_OF_TURN, neg_inf_third);
+    delay(100);
+    stream.inject(frame(0x36, payload));
+    mti.poll();
+    assert(!mti.has_decoded_packet());
+    assert(!mti.has_new_euler() && !mti.has_new_acc() && !mti.has_new_gyro());
+    assert(mti.get_euler().roll == previous.euler.roll &&
+           mti.get_euler().updated_ms == previous.euler.updated_ms);
+    assert(mti.get_raw_acc().y == previous.acc.y &&
+           mti.get_raw_acc().updated_ms == previous.acc.updated_ms);
+    assert(mti.get_gyro().z == previous.gyro.z &&
+           mti.get_gyro().updated_ms == previous.gyro.updated_ms);
+
+    payload.clear();
+    append_measurement(payload, ACCELERATION, finite);
+    append_measurement(payload, EULER_ENU, nan_first);
+    append_measurement(payload, RATE_OF_TURN, finite);
+    delay(100);
+    stream.inject(frame(0x36, payload));
+    mti.poll();
+    Mti_Serial::Packet mixed;
+    assert(mti.pop_packet(mixed));
+    assert(!mixed.euler.valid && mixed.acc.valid && mixed.gyro.valid);
+    assert(!mti.has_new_euler() && mti.has_new_acc() && mti.has_new_gyro());
+    assert(mti.get_euler().valid && mti.get_euler().roll == previous.euler.roll &&
+           mti.get_euler().updated_ms == previous.euler.updated_ms);
+    assert(mixed.acc.x == std::numeric_limits<float>::max() && mixed.acc.y == -3.f);
+    assert(mixed.gyro.x == std::numeric_limits<float>::max() && mixed.gyro.y == -3.f);
+
+    payload.clear();
+    append_measurement(payload, EULER_ENU, finite);
+    delay(100);
+    stream.inject(frame(0x36, payload));
+    mti.poll();
+    Mti_Serial::Packet recovered;
+    assert(mti.pop_packet(recovered));
+    assert(recovered.euler.valid && mti.has_new_euler());
+    assert(recovered.euler.roll == std::numeric_limits<float>::max() && recovered.euler.pitch == -3.f);
+    assert(recovered.euler.updated_ms > previous.euler.updated_ms);
+    stream.verify_complete();
+}
+
 void test_unsupported_ambiguous_and_mixed_outputs()
 {
     Scripted_Stream stream;
@@ -284,8 +353,9 @@ int main()
     test_read_and_decode(EULER_NED, Mti_Serial::COORD_NED);
     test_read_and_decode(EULER_NWU, Mti_Serial::COORD_NWU);
     test_skip_unexpected_blocks();
+    test_skip_non_finite_measurements();
     test_unsupported_ambiguous_and_mixed_outputs();
     test_configure_checks_ack_and_clears_previous_samples();
     test_read_errors_and_recovery();
-    std::cout << "MTi output configuration: 7 test cases passed\n";
+    std::cout << "MTi output configuration and measurements: 8 test cases passed\n";
 }
