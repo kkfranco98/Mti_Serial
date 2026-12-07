@@ -63,11 +63,46 @@ public:
 
     enum FilterProfile
     {
+        FILTER_PROFILE_UNDEFINED = 0, // Local sentinel, not an Xbus profile.
         FILTER_PROFILE_GENERAL = 0x32,
         FILTER_PROFILE_HIGH_MAG_DEP = 0x33,
         FILTER_PROFILE_DYNAMIC = 0x34,
         FILTER_PROFILE_NORTH_REFERENCE = 0x35,
         FILTER_PROFILE_VRU_GENERAL = 0x36
+    };
+
+    struct FilterProfileInfo
+    {
+        uint8_t id;
+        uint8_t version;
+    };
+
+    struct FilterProfileList
+    {
+        static const size_t MAX_ENTRIES = 5;
+        static const size_t LABEL_SIZE = 20;
+
+        struct Entry
+        {
+            FilterProfileInfo profile;
+            char label[LABEL_SIZE + 1];
+        };
+
+        Entry entries[MAX_ENTRIES];
+        size_t count;
+    };
+
+    struct OptionFlags
+    {
+        bool ahs_enabled;
+        bool icc_enabled;
+    };
+
+    enum class OptionChange : uint8_t
+    {
+        KEEP,
+        TURN_ON,
+        TURN_OFF
     };
 
     struct Euler
@@ -229,10 +264,25 @@ public:
     Result set_aircraft_alignment(uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
     Result reset_alignment(uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
 
+    static FilterProfile filter_profile_from_id(uint8_t id);
+
     Result set_filter_profile(FilterProfile profile,
                               uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
 
     Result set_general_filter_profile(uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
+
+    // Call these between go_to_config() and go_to_measurement().
+    // Writes wait for acknowledgement; use the corresponding read to verify.
+    Result set_filter_profile_in_config(FilterProfile profile,
+                                        uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
+    Result read_filter_profile_in_config(FilterProfileInfo &profile,
+                                         uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
+    Result read_available_filter_profiles_in_config(FilterProfileList &profiles,
+                                                    uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
+    Result read_option_flags_in_config(OptionFlags &flags,
+                                       uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
+    Result update_option_flags_in_config(OptionChange ahs, OptionChange icc,
+                                         uint32_t timeout_ms = MTI3_UART_DEFAULT_COMMAND_TIMEOUT_MS);
 
 private:
     enum ParserState
@@ -297,6 +347,7 @@ private:
     Result send_command_and_wait_ack(const uint8_t *cmd, size_t len,
                                      uint8_t expected_mid, uint32_t timeout_ms);
     Result wait_for_mid(uint8_t expected_mid, uint32_t timeout_ms, XbusFrame *out_frame);
+    Result request_config_value(uint8_t mid, uint8_t expected_mid, uint32_t timeout_ms);
 
     Result build_output_configuration_command(uint16_t hz, CoordinateSystem coord,
                                               uint8_t *out_cmd, size_t out_size, size_t &out_len) const;

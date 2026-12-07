@@ -7,6 +7,34 @@
 #include <esp_timer.h>
 #endif
 
+namespace
+{
+constexpr uint8_t MID_REQ_AVAILABLE_FILTER_PROFILES = 0x62;
+constexpr uint8_t MID_AVAILABLE_FILTER_PROFILES = 0x63;
+constexpr uint8_t MID_OPTION_FLAGS = 0x48;
+constexpr uint8_t MID_OPTION_FLAGS_ACK = 0x49;
+constexpr uint32_t OPTION_FLAG_AHS = 0x00000010;
+constexpr uint32_t OPTION_FLAG_ICC = 0x00000080;
+
+bool add_option_change(Mti_Serial::OptionChange change, uint32_t flag,
+                       uint32_t &set_flags, uint32_t &clear_flags)
+{
+    switch (change)
+    {
+    case Mti_Serial::OptionChange::KEEP:
+        return true;
+    case Mti_Serial::OptionChange::TURN_ON:
+        set_flags |= flag;
+        return true;
+    case Mti_Serial::OptionChange::TURN_OFF:
+        clear_flags |= flag;
+        return true;
+    }
+
+    return false;
+}
+}
+
 Mti_Serial::Mti_Serial(Stream &serial)
     : Mti_Serial(serial, NULL, NULL)
 {
@@ -706,8 +734,42 @@ Mti_Serial::Result Mti_Serial::reset_alignment(uint32_t timeout_ms)
     return RESULT_OK;
 }
 
+Mti_Serial::FilterProfile Mti_Serial::filter_profile_from_id(uint8_t id)
+{
+    switch (id)
+    {
+    case FILTER_PROFILE_GENERAL:
+    case FILTER_PROFILE_HIGH_MAG_DEP:
+    case FILTER_PROFILE_DYNAMIC:
+    case FILTER_PROFILE_NORTH_REFERENCE:
+    case FILTER_PROFILE_VRU_GENERAL:
+        return static_cast<FilterProfile>(id);
+    default:
+        return FILTER_PROFILE_UNDEFINED;
+    }
+}
+
 Mti_Serial::Result Mti_Serial::set_filter_profile(FilterProfile profile, uint32_t timeout_ms)
 {
+    if (filter_profile_from_id(static_cast<uint8_t>(profile)) == FILTER_PROFILE_UNDEFINED)
+        return RESULT_INVALID_ARG;
+
+    Result r = go_to_config(timeout_ms);
+    if (r != RESULT_OK)
+        return r;
+
+    r = set_filter_profile_in_config(profile, timeout_ms);
+    if (r != RESULT_OK)
+        return r;
+
+    return go_to_measurement(timeout_ms);
+}
+
+Mti_Serial::Result Mti_Serial::set_filter_profile_in_config(FilterProfile profile, uint32_t timeout_ms)
+{
+    if (filter_profile_from_id(static_cast<uint8_t>(profile)) == FILTER_PROFILE_UNDEFINED)
+        return RESULT_INVALID_ARG;
+
     uint8_t cmd[7];
 
     cmd[0] = XBUS_PREAMBLE;
@@ -718,20 +780,108 @@ Mti_Serial::Result Mti_Serial::set_filter_profile(FilterProfile profile, uint32_
     cmd[5] = (uint8_t)profile; // LSB
     cmd[6] = compute_checksum(XBUS_BID, cmd[2], cmd[3], &cmd[4]);
 
-    Result r = go_to_config(timeout_ms);
-    if (r != RESULT_OK)
-        return r;
-
-    r = send_command_and_wait_ack(cmd, sizeof(cmd), MID_SET_FILTER_PROFILE_ACK, timeout_ms);
-    if (r != RESULT_OK)
-        return r;
-
-    return go_to_measurement(timeout_ms);
+    return send_command_and_wait_ack(cmd, sizeof(cmd), MID_SET_FILTER_PROFILE_ACK, timeout_ms);
 }
 
 Mti_Serial::Result Mti_Serial::set_general_filter_profile(uint32_t timeout_ms)
 {
     return set_filter_profile(FILTER_PROFILE_GENERAL, timeout_ms);
+}
+
+Mti_Serial::Result Mti_Serial::request_config_value(uint8_t mid, uint8_t expected_mid, uint32_t timeout_ms)
+{
+    const uint8_t cmd[] = {XBUS_PREAMBLE, XBUS_BID, mid, 0, compute_checksum(XBUS_BID, mid, 0, NULL)};
+    return send_command_and_wait_ack(cmd, sizeof(cmd), expected_mid, timeout_ms);
+}
+
+Mti_Serial::Result Mti_Serial::read_filter_profile_in_config(FilterProfileInfo &profile, uint32_t timeout_ms)
+{
+    // The request and setter share the MID; a read uses an empty payload.
+    const Result r = request_config_value(MID_SET_FILTER_PROFILE, MID_SET_FILTER_PROFILE_ACK, timeout_ms);
+    if (r != RESULT_OK)
+        return r;
+
+    if (_last_valid_frame.len != 2)
+        return RESULT_BAD_ACK;
+
+    profile.id = _last_valid_frame.payload[1];
+    profile.version = _last_valid_frame.payload[0];
+    return RESULT_OK;
+}
+
+Mti_Serial::Result Mti_Serial::read_available_filter_profiles_in_config(FilterProfileList &profiles, uint32_t timeout_ms)
+{
+    const Result r = request_config_value(MID_REQ_AVAILABLE_FILTER_PROFILES, MID_AVAILABLE_FILTER_PROFILES, timeout_ms);
+    if (r != RESULT_OK)
+        return r;
+
+    constexpr size_t ENTRY_SIZE = 2 + FilterProfileList::LABEL_SIZE;
+    const size_t len = _last_valid_frame.len;
+    if (len == 0 || len % ENTRY_SIZE != 0 || len / ENTRY_SIZE > FilterProfileList::MAX_ENTRIES)
+        return RESULT_BAD_ACK;
+
+    FilterProfileList decoded = {};
+    for (size_t offset = 0; offset < len; offset += ENTRY_SIZE)
+    {
+        const uint8_t *entry = &_last_valid_frame.payload[offset];
+        if (entry[0] == 0)
+            continue;
+
+        FilterProfileList::Entry &out = decoded.entries[decoded.count++];
+        out.profile.id = entry[0];
+        out.profile.version = entry[1];
+
+        size_t label_len = FilterProfileList::LABEL_SIZE;
+        while (label_len > 0 && entry[2 + label_len - 1] == ' ')
+            --label_len;
+
+        memcpy(out.label, entry + 2, label_len);
+        out.label[label_len] = '\0';
+    }
+
+    profiles = decoded;
+    return RESULT_OK;
+}
+
+Mti_Serial::Result Mti_Serial::read_option_flags_in_config(OptionFlags &flags, uint32_t timeout_ms)
+{
+    const Result r = request_config_value(MID_OPTION_FLAGS, MID_OPTION_FLAGS_ACK, timeout_ms);
+    if (r != RESULT_OK)
+        return r;
+
+    if (_last_valid_frame.len != sizeof(uint32_t))
+        return RESULT_BAD_ACK;
+
+    uint32_t value = 0;
+    for (size_t i = 0; i < sizeof(value); ++i)
+        value = (value << 8) | _last_valid_frame.payload[i];
+
+    flags.ahs_enabled = (value & OPTION_FLAG_AHS) != 0;
+    flags.icc_enabled = (value & OPTION_FLAG_ICC) != 0;
+    return RESULT_OK;
+}
+
+Mti_Serial::Result Mti_Serial::update_option_flags_in_config(OptionChange ahs, OptionChange icc, uint32_t timeout_ms)
+{
+    uint32_t set_flags = 0;
+    uint32_t clear_flags = 0;
+    if (!add_option_change(ahs, OPTION_FLAG_AHS, set_flags, clear_flags) ||
+        !add_option_change(icc, OPTION_FLAG_ICC, set_flags, clear_flags))
+        return RESULT_INVALID_ARG;
+
+    if ((set_flags | clear_flags) == 0)
+        return RESULT_OK;
+
+    uint8_t cmd[13] = {XBUS_PREAMBLE, XBUS_BID, MID_OPTION_FLAGS, 8};
+    for (size_t i = 0; i < 4; ++i)
+    {
+        const size_t shift = (3 - i) * 8;
+        cmd[4 + i] = (uint8_t)(set_flags >> shift);
+        cmd[8 + i] = (uint8_t)(clear_flags >> shift);
+    }
+    cmd[12] = compute_checksum(XBUS_BID, cmd[2], cmd[3], cmd + 4);
+
+    return send_command_and_wait_ack(cmd, sizeof(cmd), MID_OPTION_FLAGS_ACK, timeout_ms);
 }
 
 const Mti_Serial::Euler &Mti_Serial::get_euler() const { return _euler; }
