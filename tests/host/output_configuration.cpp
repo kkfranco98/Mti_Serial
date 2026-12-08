@@ -182,6 +182,59 @@ void test_skip_unexpected_blocks()
     stream.verify_complete();
 }
 
+void check_bad_measurement_frame_recovery(const Bytes &invalid, uint32_t bad_checksums, uint32_t bad_lengths)
+{
+    Scripted_Stream stream;
+    Mti_Serial mti(stream);
+    stream.expect_begin(output({{EULER_ENU, 10}}));
+    assert(mti.begin() == Mti_Serial::RESULT_OK);
+
+    const Bytes valid = measurements({EULER_ENU});
+    stream.inject(valid);
+    mti.poll();
+    Mti_Serial::Packet previous;
+    assert(mti.pop_packet(previous) && previous.euler.valid);
+    mti.clear_new_euler_flag();
+    const auto stats = mti.get_stats();
+
+    delay(100);
+    stream.inject(invalid);
+    mti.poll();
+    assert(!mti.has_decoded_packet());
+    assert(!mti.has_new_euler() && !mti.has_new_acc() && !mti.has_new_gyro());
+    assert(mti.get_euler().valid && mti.get_euler().roll == previous.euler.roll &&
+           mti.get_euler().updated_ms == previous.euler.updated_ms);
+    assert(mti.get_stats().frames_bad_checksum == stats.frames_bad_checksum + bad_checksums);
+    assert(mti.get_stats().frames_bad_length == stats.frames_bad_length + bad_lengths);
+
+    delay(100);
+    stream.inject(valid);
+    mti.poll();
+    Mti_Serial::Packet recovered;
+    assert(mti.pop_packet(recovered) && recovered.euler.valid && mti.has_new_euler());
+    assert(recovered.euler.roll == 1.5f && recovered.euler.pitch == -2.f && recovered.euler.yaw == 0.25f);
+    assert(recovered.euler.updated_ms > previous.euler.updated_ms);
+    assert(!mti.has_decoded_packet());
+    stream.verify_complete();
+}
+
+void test_reject_bad_checksum()
+{
+    Bytes invalid = measurements({EULER_ENU});
+    invalid.back() ^= 1;
+    check_bad_measurement_frame_recovery(invalid, 1, 0);
+}
+
+void test_reject_invalid_measurement_length()
+{
+    Bytes payload;
+    append_u16(payload, EULER_ENU);
+    payload.push_back(12);
+    payload.insert(payload.end(), {0x3F, 0xC0, 0, 0, 0xC0, 0, 0, 0});
+    // The Xbus checksum is valid, but the measurement block is incomplete.
+    check_bad_measurement_frame_recovery(frame(0x36, payload), 0, 1);
+}
+
 void test_skip_non_finite_measurements()
 {
     Scripted_Stream stream;
@@ -353,9 +406,11 @@ int main()
     test_read_and_decode(EULER_NED, Mti_Serial::COORD_NED);
     test_read_and_decode(EULER_NWU, Mti_Serial::COORD_NWU);
     test_skip_unexpected_blocks();
+    test_reject_bad_checksum();
+    test_reject_invalid_measurement_length();
     test_skip_non_finite_measurements();
     test_unsupported_ambiguous_and_mixed_outputs();
     test_configure_checks_ack_and_clears_previous_samples();
     test_read_errors_and_recovery();
-    std::cout << "MTi output configuration and measurements: 8 test cases passed\n";
+    std::cout << "MTi output configuration and measurements: 10 test cases passed\n";
 }
