@@ -1,6 +1,6 @@
 {
     "name": "Mti_Serial",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "description": "Minimal Arduino library for MTi devices over serial",
     "keywords": [
         "mti",

@@ -353,6 +353,7 @@ private:
     ParserStats _stats;
 
     void service_parser_timeout();
+    bool poll_for_frame_since(uint32_t start_ms, uint32_t timeout_ms);
     size_t read_transport(uint8_t *buffer, size_t size);
     void process_byte(uint8_t b);
     void on_frame_ready(const XbusFrame &frame);

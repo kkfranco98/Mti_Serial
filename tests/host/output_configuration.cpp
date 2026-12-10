@@ -9,7 +9,15 @@
 #include <vector>
 
 static uint32_t now_ms = 1;
-uint32_t millis() { return now_ms; }
+static unsigned clock_reads_before_jump = 0;
+static uint32_t clock_jump_ms = 0;
+uint32_t millis()
+{
+    const uint32_t now = now_ms;
+    if (clock_reads_before_jump != 0 && --clock_reads_before_jump == 0)
+        now_ms += clock_jump_ms;
+    return now;
+}
 uint32_t micros() { return now_ms * 1000; }
 void delay(uint32_t ms) { now_ms += ms; }
 void yield() { delay(1); }
@@ -97,8 +105,21 @@ public:
         _reads.insert(_reads.end(), bytes.begin(), bytes.end());
     }
 
+    void inject_after(uint32_t delay_ms, const Bytes &bytes)
+    {
+        _scheduled.emplace_back((now_ms - _start_ms) + delay_ms, bytes);
+    }
+
     void verify_complete() const { assert(_commands.empty()); }
-    int available() override { return static_cast<int>(_reads.size()); }
+    int available() override
+    {
+        while (!_scheduled.empty() && now_ms - _start_ms >= _scheduled.front().first)
+        {
+            inject(_scheduled.front().second);
+            _scheduled.pop_front();
+        }
+        return static_cast<int>(_reads.size());
+    }
 
     int read() override
     {
@@ -121,7 +142,9 @@ public:
     void flush() override {}
 
 private:
+    const uint32_t _start_ms = now_ms;
     std::deque<std::pair<Bytes, Bytes>> _commands;
+    std::deque<std::pair<uint32_t, Bytes>> _scheduled;
     std::deque<uint8_t> _reads;
 };
 
@@ -360,6 +383,79 @@ void test_configure_checks_ack_and_clears_previous_samples()
     stream.verify_complete();
 }
 
+void test_command_timeout_after_clock_jump()
+{
+    class Clock_Jump_Stream : public Scripted_Stream
+    {
+        void flush() override
+        {
+            // Simulate preemption between the timeout check and the old second clock read.
+            clock_reads_before_jump = 2;
+            clock_jump_ms = 6;
+        }
+    } stream;
+
+    Mti_Serial mti(stream);
+    stream.expect(0x30, {}, frame(0x31));
+    assert(mti.go_to_config(5) == Mti_Serial::RESULT_TIMEOUT);
+    stream.verify_complete();
+}
+
+void test_unexpected_frame_keeps_original_deadline()
+{
+    {
+        Scripted_Stream stream;
+        Mti_Serial mti(stream);
+        stream.expect(0x30, {}, {});
+        stream.inject_after(3, frame(0x11));
+        stream.inject_after(4, frame(0x31));
+        assert(mti.go_to_config(5) == Mti_Serial::RESULT_OK);
+        stream.verify_complete();
+    }
+
+    {
+        Scripted_Stream stream;
+        Mti_Serial mti(stream);
+        stream.expect(0x30, {}, {});
+        stream.inject_after(4, frame(0x11));
+        stream.inject_after(5, frame(0x31));
+        const uint32_t start = millis();
+        assert(mti.go_to_config(5) == Mti_Serial::RESULT_TIMEOUT);
+        assert(millis() - start == 5);
+        stream.verify_complete();
+    }
+}
+
+void test_command_timeout_during_read()
+{
+    class Slow_Reply_Stream : public Scripted_Stream
+    {
+        int read() override
+        {
+            if (available() == 1)
+                delay(5);
+            return Scripted_Stream::read();
+        }
+    } stream;
+
+    Mti_Serial mti(stream);
+    stream.expect(0x30, {}, frame(0x31));
+    assert(mti.go_to_config(5) == Mti_Serial::RESULT_TIMEOUT);
+    stream.verify_complete();
+}
+
+void test_command_timeout_across_clock_wrap()
+{
+    const uint32_t start = std::numeric_limits<uint32_t>::max() - 2;
+    now_ms = start;
+    Scripted_Stream stream;
+    Mti_Serial mti(stream);
+    stream.expect(0x30, {}, {});
+    assert(mti.go_to_config(5) == Mti_Serial::RESULT_TIMEOUT);
+    assert(millis() - start == 5 && millis() < start);
+    stream.verify_complete();
+}
+
 void test_read_errors_and_recovery()
 {
     Scripted_Stream stream;
@@ -412,5 +508,9 @@ int main()
     test_unsupported_ambiguous_and_mixed_outputs();
     test_configure_checks_ack_and_clears_previous_samples();
     test_read_errors_and_recovery();
-    std::cout << "MTi output configuration and measurements: 10 test cases passed\n";
+    test_command_timeout_after_clock_jump();
+    test_unexpected_frame_keeps_original_deadline();
+    test_command_timeout_during_read();
+    test_command_timeout_across_clock_wrap();
+    std::cout << "MTi output configuration, measurements and timeouts: 14 test cases passed\n";
 }

@@ -192,7 +192,11 @@ void Mti_Serial::poll()
 
 bool Mti_Serial::poll_until_frame(uint32_t timeout_ms)
 {
-    const uint32_t start_ms = millis();
+    return poll_for_frame_since(millis(), timeout_ms);
+}
+
+bool Mti_Serial::poll_for_frame_since(uint32_t start_ms, uint32_t timeout_ms)
+{
     _frame_ready = false;
 
     while ((uint32_t)(millis() - start_ms) < timeout_ms)
@@ -211,16 +215,20 @@ bool Mti_Serial::poll_until_frame(uint32_t timeout_ms)
         while (_serial.available() > 0)
         {
             if ((uint32_t)(millis() - start_ms) >= timeout_ms)
-                break;
+                return false;
 
             const int raw = _serial.read();
             if (raw < 0)
                 break;
 
-            _last_rx_ms = millis();
+            const uint32_t received_ms = millis();
+            _last_rx_ms = received_ms;
             _stats.bytes_rx++;
 
             process_byte((uint8_t)raw);
+
+            if (received_ms - start_ms >= timeout_ms)
+                return false;
 
             if (_frame_ready)
                 return true;
@@ -546,13 +554,8 @@ Mti_Serial::Result Mti_Serial::wait_for_mid(uint8_t expected_mid, uint32_t timeo
 {
     const uint32_t start_ms = millis();
 
-    while ((uint32_t)(millis() - start_ms) < timeout_ms)
+    while (poll_for_frame_since(start_ms, timeout_ms))
     {
-        const uint32_t remaining = timeout_ms - (uint32_t)(millis() - start_ms);
-
-        if (!poll_until_frame(remaining))
-            break;
-
         _frame_ready = false;
 
         if (_last_valid_frame.mid == expected_mid)
